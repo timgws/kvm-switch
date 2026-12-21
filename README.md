@@ -22,7 +22,8 @@ allowing full control over your switching layout.
 ## Where does it run?
 * macOS 11
 * Windows 10
-* Archlinux (with X11 - not Wayland)
+* Archlinux
+* **NEW** [KDE/Wayland vibe coded client](https://github.com/timgws/kvm-switch.kwin)
 
 ## What devices can be controlled?
 * KVM controllers (such as the Startech SV431DVIUDDM or ConnectPRO UDP2-14AP)
