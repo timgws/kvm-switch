@@ -1,6 +1,7 @@
 package config
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"github.com/pelletier/go-toml/v2"
@@ -10,10 +11,12 @@ import (
 )
 
 type Config struct {
-	Server  ServerConfig   `toml:"server"`
-	TLS     *TlsConfig     `toml:"tls"`
-	Drivers []DriverConfig `toml:"drivers"`
-	Layout  *LayoutConfig  `toml:"layout"`
+	sourcePath   string
+	sourceDigest [32]byte
+	Server       ServerConfig   `toml:"server"`
+	TLS          *TlsConfig     `toml:"tls"`
+	Drivers      []DriverConfig `toml:"drivers"`
+	Layout       *LayoutConfig  `toml:"layout"`
 }
 
 type ServerConfig struct {
@@ -60,12 +63,18 @@ type LayoutConfig struct {
 	Computers []ComputerConfig `toml:"computers"`
 }
 
+type EditorPosition struct {
+	X uint16 `toml:"x"`
+	Y uint16 `toml:"y"`
+}
+
 type ComputerConfig struct {
-	Name   string         `toml:"name"`
-	Left   []ActionConfig `toml:"left"`
-	Right  []ActionConfig `toml:"right"`
-	Top    []ActionConfig `toml:"top"`
-	Bottom []ActionConfig `toml:"bottom"`
+	Position *EditorPosition `toml:"position,omitempty,inline" json:",omitempty"`
+	Name     string          `toml:"name"`
+	Left     []ActionConfig  `toml:"left"`
+	Right    []ActionConfig  `toml:"right"`
+	Top      []ActionConfig  `toml:"top"`
+	Bottom   []ActionConfig  `toml:"bottom"`
 }
 
 type ActionConfig struct {
@@ -82,6 +91,18 @@ func Load(path string) (*Config, error) {
 		return nil, err
 	}
 
+	cfg, err := Parse(b)
+	if err != nil {
+		return nil, err
+	}
+	cfg.sourcePath, cfg.sourceDigest = path, sha256.Sum256(b)
+	return cfg, nil
+}
+
+// Source identifies the exact file read at startup for conflict detection.
+func (c *Config) Source() (string, [32]byte) { return c.sourcePath, c.sourceDigest }
+
+func Parse(b []byte) (*Config, error) {
 	var cfg Config
 	if err := toml.Unmarshal(b, &cfg); err != nil {
 		return nil, err
@@ -131,10 +152,9 @@ func (c *Config) applyDefaults() {
 		}
 	}
 
-	fmt.Printf("==>\n")
-	fmt.Printf("==> %v", c.TLS)
-	c.TLS.RealIPAddresses, _ = parseIPs(c.TLS.IPAddresses)
-	fmt.Printf("==>\n")
+	if c.TLS != nil {
+		c.TLS.RealIPAddresses, _ = parseIPs(c.TLS.IPAddresses)
+	}
 }
 
 func parseIPs(ipStrs []string) ([]net.IP, error) {

@@ -1,14 +1,15 @@
 package blustream
 
 import (
-	"bytes"
-	"github.com/tarm/serial"
-	d "github.com/timgws/kvm-switch/server/drivers"
-	"github.com/timgws/kvm-switch/server/serialdiscovery"
+	"encoding/json"
 	"log"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/timgws/kvm-switch/server/drivers"
+	"github.com/timgws/kvm-switch/server/serialdiscovery"
 )
 
 var EnableDebugMode = false
@@ -38,13 +39,13 @@ type BlustreamConfig struct {
 
 // BlustreamInput represents a HDMI/DVI/USB-C input on a given Blustream matrix
 type BlustreamInput struct {
-	*d.Input
+	*drivers.Input
 	Edid string
 }
 
 // BlustreamOutput represents a HDMI/DVI/USB-C input on a given Blustream matrix
 type BlustreamOutput struct {
-	*d.Output
+	*drivers.Output
 	Edid string
 }
 
@@ -64,8 +65,8 @@ type BlustreamState struct {
 // https://www.blustream.com.au/cmx44ab
 // should work for a few other similar devices, but YMMV.
 type BlustreamMatrix struct {
-	*d.Driver
-	d.OutputMatrix
+	*drivers.Driver
+	drivers.OutputMatrix
 
 	config BlustreamConfig
 	// isRunning defines whether we are connected to the rs232 port from the device, and it is working as expected.
@@ -89,22 +90,16 @@ type BlustreamMatrix struct {
 	// messages are commands that need to be sent down the channel to the serial device.
 	messages chan string
 
-	// serialResponse contains text that is coming inbound from the Blustream device.
-	serialResponse chan string
+	manager drivers.SerialManager
 
-	// finishedSwap makes sure that matrix swaps are synchronous
-	finishedSwap chan bool
+	mu      sync.Mutex // protects port lists and the pending swap
+	pending *matrixSwap
 
 	state          BlustreamState
-	switching      bool
-	switched       bool
 	statusIncoming bool
 	statusStarted  bool
 	statusReading  Reading
 	modelSet       bool
-
-	// port contains the RS232 connection
-	port *serial.Port
 
 	// updatedInputs show inputs that have recently been updated (eg, new HDMI device coming online).
 	updatedInputs []int
@@ -139,7 +134,7 @@ func NewInstanceWithConfig(cfg BlustreamConfig) *BlustreamMatrix {
 
 	return &BlustreamMatrix{
 		isRunning: false,
-		Driver: &d.Driver{
+		Driver: &drivers.Driver{
 			Name:      cfg.Name,
 			ShortName: cfg.ShortName,
 		},
@@ -166,284 +161,190 @@ func (d *BlustreamMatrix) GetShortName() string {
 }
 
 func (d *BlustreamMatrix) DriverName() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.Name
 }
 
-// IsRunning will show if the device is being read from or not.
 func (d *BlustreamMatrix) IsRunning() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	return d.isRunning
 }
 
-// Start initializes the connection, sends first status command.
+func (d *BlustreamMatrix) LastError() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.Error
+}
+
+func (d *BlustreamMatrix) MarshalJSON() ([]byte, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	type snapshot BlustreamMatrix
+	return json.Marshal((*snapshot)(d))
+}
+
 func (d *BlustreamMatrix) Start() bool {
+	d.mu.Lock()
 	d.StartAttempted = true
-
-	// Ensure channels exist before any goroutine uses them.
-	if d.messages == nil {
-		d.messages = make(chan string, 64)
-	}
-	if d.serialResponse == nil {
-		d.serialResponse = make(chan string, 256)
-	}
-
-	s_dev, err := serialdiscovery.Resolve(d.config.SerialDevice, d.config.AutoDiscover, d.config.Match)
-	if err != nil {
-		d.Error = err
-		d.HasError = true
-		return false
-	}
-	d.config.SerialDevice = s_dev
-
-	c := &serial.Config{Name: d.config.SerialDevice, Baud: d.config.SerialBaud}
-	s, err := serial.OpenPort(c)
-	if err != nil {
-		d.Error = err
-		return false
-	}
-
-	d.port = s
-	go d.readPort()
-	go d.init()
-	go d.processResponses()
-	go d.writePort(s)
-	return true
+	d.mu.Unlock()
+	return d.manager.Start(drivers.SerialDevice{
+		Name:         d.ShortName,
+		Path:         d.config.SerialDevice,
+		Baud:         d.config.SerialBaud,
+		AutoDiscover: d.config.AutoDiscover,
+		Match:        d.config.Match,
+		InitCommand:  "STATUS",
+		Connected:    d.connected,
+		Disconnected: d.disconnected,
+		Response:     d.response,
+	})
 }
 
-// GetStatus ask the Blustream matrix what the current state of the device is.
-// Call me to see if devices have changes (without notifying the switch)
+func (d *BlustreamMatrix) Shutdown() bool { return d.manager.Shutdown() }
+
+func (d *BlustreamMatrix) connected(messages chan string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.messages = messages
+	d.isRunning = false
+	d.HasError, d.Error = false, nil
+	d.state = BlustreamState{}
+	d.modelSet = false
+	d.statusIncoming = true
+	d.statusStarted = true
+	d.statusReading = ReadingModel
+	d.Inputs, d.Outputs, d.updatedInputs = nil, nil, nil
+	d.NumOfInputs, d.NumOfOutputs = 0, 0
+}
+
+func (d *BlustreamMatrix) disconnected(err error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.messages = nil
+	d.isRunning = false
+	d.HasError, d.Error = err != nil, err
+	if d.pending != nil {
+		close(d.pending.done)
+		d.pending = nil
+	}
+}
+
 func (d *BlustreamMatrix) GetStatus() {
-	d.pingStatus()
-}
-
-// SetOutput will change the output of a port to the given input port.
-func (d *BlustreamMatrix) SetOutput(outputName string, inputName string) {
-	if d.switching {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.messages == nil {
 		return
 	}
-	debugLog("OUTPUT MATRIX %s -> %s", outputName, inputName)
-
-	d.finishedSwap = make(chan bool)
-
-	var matrixOutput *BlustreamOutput
-	var matrixInput *BlustreamInput
-
-	debugLog("Out/In: %s, %s", d.Outputs, d.Inputs)
-
-	for i, output := range d.Outputs {
-		if output.OutputName == outputName {
-			debugLog("<- OUTPUT %s == %s", output.OutputName, outputName)
-			matrixOutput = &d.Outputs[i]
-		}
-	}
-	for i, input := range d.Inputs {
-		if input.InputName == inputName {
-			debugLog("<- INPUT %s == %s", input.InputName, inputName)
-			matrixInput = &d.Inputs[i]
-		}
-	}
-
-	if matrixInput != nil && matrixOutput != nil {
-		if !d.switching {
-			d.switching = true
-			d.messages <- "OUT" + outputName + "FR" + inputName
-		}
-	}
-
 	select {
-	case _, ok := <-d.finishedSwap:
-		if ok {
-			return
+	case d.messages <- "STATUS":
+		d.statusIncoming = true
+	default:
+		log.Printf("[%s] command queue full", d.ShortName)
+	}
+}
+
+type matrixSwap struct {
+	output, input string
+	done          chan struct{}
+}
+
+// SetOutput waits for the matching reply, with one deadline for queuing and confirmation.
+func (d *BlustreamMatrix) SetOutput(outputName, inputName string) {
+	d.mu.Lock()
+	if d.pending != nil || d.messages == nil || d.GetInput(inputName) == nil {
+		d.mu.Unlock()
+		return
+	}
+	found := false
+	for _, output := range d.Outputs {
+		if output.OutputName == outputName {
+			found = true
+			break
 		}
 	}
-}
-
-// init the device.
-func (d *BlustreamMatrix) init() {
-	port := d.port
-	// We are going to ask the device for the current status.
-	time.Sleep(time.Millisecond * 500)
-	d.statusIncoming = true
-	d.statusReading = ReadingModel
-	n, err := port.Write([]byte("STATUS\r\n"))
-	if err != nil {
-		d.statusReading = WaitingInput
-		d.Error = err
-		d.HasError = true
-		debugLog("Could not send %d bytes for driver.", n)
+	if !found {
+		d.mu.Unlock()
+		return
 	}
-	port.Flush()
-}
-
-// init the device.
-func (d *BlustreamMatrix) pingStatus() {
-	port := d.port
-	// We are going to ask the device for the current status.
-	time.Sleep(time.Millisecond * 500)
-	d.statusIncoming = true
-	n, err := port.Write([]byte("STATUS\r\n"))
-	if err != nil {
-		d.statusReading = WaitingInput
-		d.Error = err
-		d.HasError = true
-		debugLog("Could not send %d bytes for driver.", n)
-	}
-	port.Flush()
-}
-
-// writePort manages a channel that allows us to send & receive data to this serial connection.
-func (d *BlustreamMatrix) writePort(port *serial.Port) {
-	go func() {
-		for {
-			select {
-			case msg := <-d.messages:
-				debugLog("==> WRITE PORT MSG: %s", msg)
-				n, err := port.Write([]byte(msg + "\r\n"))
-				if err != nil {
-					debugLog("Error writing %d bytes: %s", n, err)
-					d.HasError = true
-					d.Error = err
-				}
-			}
+	swap := &matrixSwap{outputName, inputName, make(chan struct{}, 1)}
+	d.pending = swap
+	messages := d.messages
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		if d.pending == swap {
+			d.pending = nil
 		}
+		d.mu.Unlock()
 	}()
+
+	timer := time.NewTimer(2 * time.Second)
+	defer timer.Stop()
+	cmd := "OUT" + outputName + "FR" + inputName
+	select {
+	case messages <- cmd:
+	case <-swap.done:
+		return
+	case <-timer.C:
+		log.Printf("[blustream] timed out queuing %s", cmd)
+		return
+	}
+	select {
+	case <-swap.done:
+	case <-timer.C:
+		log.Printf("[blustream] timed out waiting for %s", cmd)
+	}
 }
 
-// readPort continuously reads data from the serial port, checks if there is some new data received
-// and sends it down to the serialResponse channel when we are g2g with a response from a command.
-//
-// TODO: This needs a big refactor. It's a little dodgy, but it does the trick.
-func (d *BlustreamMatrix) readPort() {
-	port := *d.port
-	var command string
-	for {
-		buf := make([]byte, 820)
-		n, err := port.Read(buf)
-		if err != nil {
-			log.Fatal(n, err)
+var swapReply = regexp.MustCompile(`^\[SUCCESS\]\s*Set output (\d+) connect from input (\d+)\.?\s*$`)
+
+func (d *BlustreamMatrix) confirmSwap(msg string) {
+	match := swapReply.FindStringSubmatch(msg)
+	if match == nil {
+		return
+	}
+	if swap := d.pending; swap != nil && swap.output == match[1] && swap.input == match[2] {
+		select {
+		case swap.done <- struct{}{}:
+		default: // duplicate reply
 		}
+	}
+}
 
-		b := bytes.Trim(buf, "\x00")
-		tmpString := string(b)
-		command = command + tmpString
-
-		commands := strings.Split(command, "\r\n")
-
-		numCommands := len(commands)
-		if numCommands > 1 {
-			for i := range commands {
-				// if we are at the last command, check that we have an empty command...
-				if i == numCommands-1 {
-					if commands[i] == "" {
-						buf = []byte("")
-						debugLog("BUFFER: %s %q", buf, buf)
-						continue
-					}
-				} else if i != numCommands {
-					currentCommand := commands[0]
-					if len(commands) > 1 {
-						numCommands--
-						commands = commands[1:]
-
-						//buf = []byte(string(commands.joi))
-						command = strings.Join(commands, "\r\n")
-						buf = []byte(command)
-					}
-
-					d.serialResponse <- currentCommand
-
-					debugLog("==> Command #%d/%d: %s", i+1, len(commands), currentCommand)
-				}
-			}
-
-			if EnableDebugMode == false {
-				debugLog("🧐 Inspecting the buffer contents")
-				debugLog("BUFFER CONTENTS: %s tmpString: %s", buf, tmpString)
-				debugLog("commands: %s - %q", commands, buf)
-			}
+// response processes one line while holding the same lock as status snapshots.
+func (d *BlustreamMatrix) response(msg string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.state.ModelName != "" {
+		msg = strings.TrimPrefix(msg, d.state.ModelName+"> ")
+	}
+	if strings.HasPrefix(msg, "[SUCCESS]") {
+		d.confirmSwap(msg)
+		return
+	}
+	if d.statusIncoming && msg == "STATUS" {
+		d.statusReading = ReadingModel
+		d.statusStarted = true
+		d.statusIncoming = false
+		return
+	}
+	if d.statusReading == NotReadingStatus || strings.TrimSpace(msg) == "" {
+		return
+	}
+	if strings.HasPrefix(msg, "==") {
+		if d.statusStarted {
+			d.statusStarted = false
 		} else {
-			debugLog("Incomplete command from serial... expected newline")
+			d.statusReading = NotReadingStatus
+			d.statusIncoming = false
+			d.NumOfOutputs = len(d.Outputs)
+			d.isRunning = true
 		}
+		return
 	}
-}
-
-// processResponses reads serial commands that have been fully read from the serial connection.
-func (d *BlustreamMatrix) processResponses() {
-	go func() {
-		for {
-			select {
-			case msg := <-d.serialResponse:
-				debugLog("<== READ SERIAL COMMAND: %s %q", msg, msg)
-
-				// Sometimes the output contains the model name. Hope we have it!
-				if strings.Contains(msg, "> ") && len(d.state.ModelName) > 0 {
-					s := strings.SplitN(msg, "> ", 2)
-					if s[0] == d.state.ModelName {
-						msg = strings.Join(s[1:], "> ")
-					}
-				}
-
-				// NOTE status-response.txt to see what we are parsing.
-				// If we see that the STATUS command is incoming, then we need to hold some state:
-				if d.statusIncoming && msg == "STATUS" {
-					// State 1: starting to read the status, but the command itself has not started to be received.
-					// State 2: skip normal command processing, and parse the status command.
-					// State 3: Finished reading the status command, go back to reading the command output as normal.
-					debugLog("🍔 Eating the status command from Blustream")
-					// Here we enter state 1.
-					d.statusReading = ReadingModel
-					d.statusStarted = true // get ready for state 2.
-					d.statusIncoming = false
-				} else if d.statusReading > NotReadingStatus && len(msg) > 2 {
-					if msg[:2] == "==" {
-						// for the first set of "==", we need to stay in the status incoming state.
-						// for the second, we can leave this special state.
-						if d.statusStarted {
-							// Here we enter state 2.
-							debugLog("🥇 The next line of should be the start of our statuses.")
-							d.statusStarted = false
-							continue
-						}
-
-						// Here we enter state 3.
-						debugLog("🥇 We have finished reading the status.")
-						d.statusStarted = true
-						d.statusReading = NotReadingStatus // leave our status state
-						continue
-					}
-
-					debugLog("😰 Status confirmed. Should it be?")
-					d.readStatus(msg)
-					continue
-				}
-
-				if len(msg) > 10 {
-					// [SUCCESS]Set output 01 connect from input 02.
-					if msg[:9] == "[SUCCESS]" {
-						//match := []byte(msg[9:])
-						r, _ := regexp.Compile(`Set output (\d*) connect from input (\d*)`)
-						f := r.FindAllStringSubmatch(msg[9:], 12)
-						if len(f[0]) == 3 {
-							debugLog("Swapped input %s to output %s", f[0][2], f[0][1])
-						}
-						if d.finishedSwap != nil {
-							select {
-							case d.finishedSwap <- true:
-							default:
-								// don't block the serial reader if nobody is waiting
-							}
-						}
-						d.switching = false
-						d.switched = true
-					}
-				}
-			}
-		}
-	}()
-}
-
-// LastError return the last
-func (d *BlustreamMatrix) LastError() error {
-	return d.Error
+	d.readStatus(msg)
 }
 
 // GetInput will return an input with a given name

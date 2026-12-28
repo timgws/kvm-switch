@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/timgws/kvm-switch/server/config"
 	"github.com/timgws/kvm-switch/server/drivers"
@@ -24,9 +25,7 @@ type allDrivers struct {
 }
 
 var Drivers allDrivers
-var TheLayout *Layout
-var JSONLayout []byte
-
+var activeLayout atomic.Pointer[Layout]
 
 func main() {
 	flag.Parse()
@@ -42,14 +41,22 @@ func main() {
 	}
 
 	setDebugMode(cfg)
-	generateLayout(cfg)
 	registerDrivers(cfg)
 	startDrivers()
 
 	hub := newHub()
+	mux := newMux(hub, cfg)
 	go hub.run()
 
+	if err := http.ListenAndServe(listenAddr, mux); err != nil {
+		log.Printf("Failed to start server: %v", err)
+	}
+}
+
+func newMux(hub *Hub, cfg *config.Config) *http.ServeMux {
 	mux := http.NewServeMux()
+	generateLayout(cfg)
+	registerEditor(mux, cfg)
 
 	// Basic endpoints
 	mux.HandleFunc("GET /", serveHome)
@@ -63,9 +70,7 @@ func main() {
 		serveWs(hub, w, r, cfg)
 	})
 
-	if err := http.ListenAndServe(listenAddr, mux); err != nil {
-		log.Printf("Failed to start server: %v", err)
-	}
+	return mux
 }
 
 func setDebugMode(cfg *config.Config) {
@@ -75,12 +80,10 @@ func setDebugMode(cfg *config.Config) {
 	blustream.EnableDebugMode = cfg.Server.Debug
 
 	for _, part := range cfg.Server.DebugModules {
-		shouldDebug := !strings.HasPrefix(part, "!")
-		if shouldDebug {
-			part = strings.TrimPrefix(part, "!")
-		}
+		module, disabled := strings.CutPrefix(part, "!")
+		shouldDebug := !disabled
 
-		switch part {
+		switch module {
 		case "server":
 			EnableDebugMode = shouldDebug
 		case "startech_kvm":
@@ -91,17 +94,27 @@ func setDebugMode(cfg *config.Config) {
 	}
 }
 
+func debugLog(format string, args ...any) {
+	if EnableDebugMode {
+		log.Printf(format, args...)
+	}
+}
+
 // generateLayout generates a layout from configuration.
 func generateLayout(cfg *config.Config) {
-	TheLayout = buildLayoutFromConfig(cfg)
-	JSONLayout, _ = json.Marshal(TheLayout)
+	layout := buildLayoutFromConfig(cfg)
+	activeLayout.Store(layout)
 	if EnableDebugMode {
-		log.Printf("Layout JSON: %s", string(JSONLayout))
+		data, _ := json.Marshal(layout)
+		log.Printf("Layout JSON: %s", data)
 	}
 }
 
 func buildLayoutFromConfig(cfg *config.Config) *Layout {
 	l := &Layout{}
+	if cfg.Layout == nil {
+		return l
+	}
 	for _, c := range cfg.Layout.Computers {
 		l.Computers = append(l.Computers, Computer{
 			Name: c.Name,

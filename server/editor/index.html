@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Layout editor · Fence</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="editor.js"></script>
+<header><div class="wrap bar">
+  <strong><span class="logo" aria-hidden="true">▥</span> Fence</strong>
+  <span>Layout editor</span>
+  <button id="reset" disabled>Reset draft</button>
+  <button class="primary" id="preview" disabled>Review layout →</button>
+</div></header>
+<main class="wrap">
+  <div id="message" role="status">Loading machines…</div>
+  <div class="workspace" hidden>
+    <section>
+      <div class="bar"><h1>Machines</h1><button id="add">＋ Add machine</button></div>
+      <p>Drag a machine by its name or focus it and use the arrow keys. Drop on another machine to swap places. Moving machines leaves edge actions unchanged.</p>
+      <div id="board"><div id="machines"></div></div>
+      <p class="legend"><b>•</b> Has actions &nbsp; ○ Unassigned</p>
+    </section>
+    <aside>
+      <div class="bar"><label for="name">Machine name</label><button class="danger" id="remove">Remove</button></div>
+      <input id="name" autocomplete="off" aria-describedby="hint">
+      <small id="hint">Must match the device name sent by the client.</small>
+      <hr>
+      <h2 id="edge"></h2>
+      <small id="neighbor"></small>
+      <div id="steps"></div>
+      <button id="append">＋ Add action</button>
+      <div class="summary"><strong>When triggered</strong><div id="summary" aria-live="polite"></div></div>
+    </aside>
+  </div>
+  <p>Editing and previewing won’t switch hardware or change the server configuration.</p>
+</main>
+<dialog aria-labelledby="title">
+  <h2 id="title">Review layout</h2>
+  <p id="manual">Replace the existing [layout] section and its computer entries in config.toml with this text. Keep your server and driver settings, then restart Fence.</p>
+  <pre></pre>
+  <div id="confirm" hidden>
+    <p>Saving replaces the layout and its comments, backs up the previous configuration and applies the new rules immediately. No hardware will switch until triggered.</p>
+    <label for="token">Editor token</label>
+    <input type="password" id="token" autocomplete="off" spellcheck="false">
+    <p role="alert" id="saveError"></p>
+  </div>
+  <div class="bar"><button id="back">Back to editor</button><a download="layout.toml">Download layout.toml</a><button class="primary" id="save" hidden>Save and apply</button></div>
+</dialog>
+</html>

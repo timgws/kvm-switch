@@ -1,9 +1,4 @@
-
 package main
-
-import (
-	"fmt"
-)
 
 // Hub maintains the set of active clients and broadcasts messages to the
 // clients.
@@ -44,13 +39,14 @@ func (h *Hub) run() {
 
 			var sd SwapDevice
 			if err := sd.Unmarshal(message); err == nil {
-				actions, _ := TheLayout.FindActions(sd.Device, sd.Direction)
-				TheLayout.Effect(actions)
+				layout := activeLayout.Load()
+				actions, _ := layout.FindActions(sd.Device, sd.Direction)
+				layout.Effect(actions)
 				//d, _ := json.Marshal(actions)
 				//log.Printf("%s", d)
 			}
 
-			fmt.Printf("Clients: %d", len(h.clients))
+			debugLog("Clients: %d", len(h.clients))
 			for client := range h.clients {
 				select {
 				case client.send <- message:

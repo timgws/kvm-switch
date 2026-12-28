@@ -2,7 +2,6 @@ package blustream
 
 import (
 	"github.com/timgws/kvm-switch/server/drivers"
-	"log"
 	"strconv"
 	"strings"
 )
@@ -107,7 +106,7 @@ func (d *BlustreamMatrix) setModel() {
 			d.modelSet = true
 		}
 
-		log.Println("[blustream]: New driver name is: " + d.Driver.Name)
+		debugLog("New driver name is: %s", d.Driver.Name)
 	}
 }
 
@@ -214,7 +213,7 @@ func (d *BlustreamMatrix) readOutputLine(res []string) {
 					}
 
 					if updatedInput {
-						log.Println(output.OutputName, "has changed")
+						debugLog("Output %s has changed", output.OutputName)
 						d.updatedInputs = append(d.updatedInputs, k)
 					}
 				}
