@@ -41,6 +41,10 @@ A Raspberry Pi or similar low-powered device is ideal for this.
 To begin, modify [config.toml](server/config.toml) with your desired layout and basic configuration
 settings.
 
+There is a graphical editor that you can use at `/editor`, to help creating layouts.
+
+![The Fence editor](./docs/editor.png)
+
 Start the server:
 ```shell
 # cd server
