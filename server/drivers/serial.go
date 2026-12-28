@@ -2,8 +2,10 @@ package drivers
 
 import (
 	"bufio"
+	"bytes"
 	"io"
 	"log"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +22,7 @@ type SerialManager struct {
 }
 
 type SerialDevice struct {
+	Debug        bool
 	Name, Path   string
 	Baud         int
 	AutoDiscover bool
@@ -83,9 +86,18 @@ func (d SerialDevice) session(stop <-chan struct{}) error {
 	if err != nil {
 		return err
 	}
+	var stream io.ReadWriter = port
+	if d.Debug {
+		log.Printf("[%s] serial opened %s baud=%d pid=%d", d.Name, path, d.Baud, os.Getpid())
+		stream = tracedPort{port, d.Name, path}
+	}
 	var readerDone chan struct{}
 	defer func() {
-		port.Close()
+		if err := port.Close(); err != nil {
+			log.Printf("[%s] serial close %s: %v", d.Name, path, err)
+		} else if d.Debug {
+			log.Printf("[%s] serial closed %s pid=%d", d.Name, path, os.Getpid())
+		}
 		if readerDone != nil {
 			<-readerDone
 		}
@@ -97,7 +109,7 @@ func (d SerialDevice) session(stop <-chan struct{}) error {
 		return nil
 	case <-time.After(500 * time.Millisecond):
 	}
-	if err := writeCommand(port, d.InitCommand); err != nil {
+	if err := writeCommand(stream, d.InitCommand); err != nil {
 		return err
 	}
 
@@ -107,8 +119,12 @@ func (d SerialDevice) session(stop <-chan struct{}) error {
 	readerDone = make(chan struct{})
 	go func() {
 		defer close(readerDone)
-		scanner := bufio.NewScanner(port)
+		scanner := bufio.NewScanner(stream)
+		scanner.Split(splitSerialLines)
 		for scanner.Scan() {
+			if len(scanner.Bytes()) == 0 {
+				continue
+			}
 			d.Response(strings.Trim(scanner.Text(), "\x00"))
 		}
 		err := scanner.Err()
@@ -126,11 +142,19 @@ func (d SerialDevice) session(stop <-chan struct{}) error {
 		case <-stop:
 			return nil
 		case cmd := <-commands:
-			if err := writeCommand(port, cmd); err != nil {
+			if err := writeCommand(stream, cmd); err != nil {
 				return err
 			}
 		}
 	}
+}
+
+// Serial consoles may terminate lines with CR, LF or CRLF.
+func splitSerialLines(data []byte, atEOF bool) (int, []byte, error) {
+	if i := bytes.IndexAny(data, "\r\n"); i >= 0 {
+		return i + 1, data[:i], nil
+	}
+	return bufio.ScanLines(data, atEOF)
 }
 
 func writeCommand(port io.Writer, cmd string) error {
@@ -140,4 +164,26 @@ func writeCommand(port io.Writer, cmd string) error {
 		return io.ErrShortWrite
 	}
 	return err
+}
+
+// Trace actual transfers before framing RX and after the port accepts TX.
+type tracedPort struct {
+	io.ReadWriter
+	name, path string
+}
+
+func (p tracedPort) Read(b []byte) (int, error) {
+	n, err := p.ReadWriter.Read(b)
+	if n > 0 {
+		log.Printf("[%s] %s raw RX %q", p.name, p.path, b[:n])
+	}
+	return n, err
+}
+
+func (p tracedPort) Write(b []byte) (int, error) {
+	n, err := p.ReadWriter.Write(b)
+	if n > 0 {
+		log.Printf("[%s] %s raw TX %q", p.name, p.path, b[:n])
+	}
+	return n, err
 }

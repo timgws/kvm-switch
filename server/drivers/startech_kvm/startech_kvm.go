@@ -129,6 +129,7 @@ func (d *StartechKvm) Start() bool {
 	d.StartAttempted = true
 	d.mu.Unlock()
 	return d.manager.Start(drivers.SerialDevice{
+		Debug:        EnableDebugMode,
 		Name:         d.ShortName,
 		Path:         d.config.SerialDevice,
 		Baud:         d.config.SerialBaud,

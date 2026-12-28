@@ -2,6 +2,7 @@ package blustream
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"regexp"
 	"strings"
@@ -13,18 +14,6 @@ import (
 )
 
 var EnableDebugMode = false
-
-// Reading keeps track of where the statemachine is in reading the `status` command from the BlueStream.
-type Reading int
-
-const (
-	NotReadingStatus Reading = iota
-	ReadingModel
-	ReadingVersion
-	WaitingInput
-	ReadingInput
-	ReadingOutput
-)
 
 // BlustreamConfig holds the device-specific configuration.
 type BlustreamConfig struct {
@@ -57,8 +46,10 @@ type BlustreamState struct {
 	ModelName      string
 	CurrentVersion string
 
-	readingInputNumber  int
-	readingOutputNumber int
+	inputs  []BlustreamInput
+	outputs []BlustreamOutput
+	section string
+	timeout *time.Timer
 }
 
 // BlustreamMatrix has been developed with a cmx44ab
@@ -95,14 +86,8 @@ type BlustreamMatrix struct {
 	mu      sync.Mutex // protects port lists and the pending swap
 	pending *matrixSwap
 
-	state          BlustreamState
-	statusIncoming bool
-	statusStarted  bool
-	statusReading  Reading
-	modelSet       bool
-
-	// updatedInputs show inputs that have recently been updated (eg, new HDMI device coming online).
-	updatedInputs []int
+	probe        *BlustreamState
+	LastStatusAt *time.Time
 
 	// Inputs are a list of all the Driver.Inputs that are present on the matrix.
 	Inputs []BlustreamInput
@@ -146,7 +131,6 @@ func NewInstanceWithConfig(cfg BlustreamConfig) *BlustreamMatrix {
 			ShortName:    cfg.ShortName,
 			Name:         cfg.Name,
 		},
-		state: BlustreamState{},
 	}
 }
 
@@ -182,7 +166,16 @@ func (d *BlustreamMatrix) MarshalJSON() ([]byte, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	type snapshot BlustreamMatrix
-	return json.Marshal((*snapshot)(d))
+	var message *string
+	if d.Error != nil {
+		msg := d.Error.Error()
+		message = &msg
+	}
+	return json.Marshal(struct {
+		*snapshot
+		Connected, SerialOpen, Checking bool
+		Error                           *string
+	}{(*snapshot)(d), d.isRunning, d.messages != nil, d.probe != nil, message})
 }
 
 func (d *BlustreamMatrix) Start() bool {
@@ -190,6 +183,7 @@ func (d *BlustreamMatrix) Start() bool {
 	d.StartAttempted = true
 	d.mu.Unlock()
 	return d.manager.Start(drivers.SerialDevice{
+		Debug:        EnableDebugMode,
 		Name:         d.ShortName,
 		Path:         d.config.SerialDevice,
 		Baud:         d.config.SerialBaud,
@@ -210,12 +204,13 @@ func (d *BlustreamMatrix) connected(messages chan string) {
 	d.messages = messages
 	d.isRunning = false
 	d.HasError, d.Error = false, nil
-	d.state = BlustreamState{}
-	d.modelSet = false
-	d.statusIncoming = true
-	d.statusStarted = true
-	d.statusReading = ReadingModel
-	d.Inputs, d.Outputs, d.updatedInputs = nil, nil, nil
+	d.beginStatus()
+}
+
+func (d *BlustreamMatrix) clearStatus() {
+	d.Name = d.config.Name
+	d.isRunning = false
+	d.Inputs, d.Outputs = nil, nil
 	d.NumOfInputs, d.NumOfOutputs = 0, 0
 }
 
@@ -223,7 +218,11 @@ func (d *BlustreamMatrix) disconnected(err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.messages = nil
-	d.isRunning = false
+	if d.probe != nil {
+		d.probe.timeout.Stop()
+		d.probe = nil
+	}
+	d.clearStatus()
 	d.HasError, d.Error = err != nil, err
 	if d.pending != nil {
 		close(d.pending.done)
@@ -234,12 +233,12 @@ func (d *BlustreamMatrix) disconnected(err error) {
 func (d *BlustreamMatrix) GetStatus() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.messages == nil {
+	if d.messages == nil || d.probe != nil {
 		return
 	}
 	select {
 	case d.messages <- "STATUS":
-		d.statusIncoming = true
+		d.beginStatus()
 	default:
 		log.Printf("[%s] command queue full", d.ShortName)
 	}
@@ -317,34 +316,55 @@ func (d *BlustreamMatrix) confirmSwap(msg string) {
 func (d *BlustreamMatrix) response(msg string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if d.state.ModelName != "" {
-		msg = strings.TrimPrefix(msg, d.state.ModelName+"> ")
+	debugLog("[%s] RX %q", d.ShortName, msg)
+	msg = strings.TrimSpace(msg)
+	if _, line, ok := strings.Cut(msg, ">"); ok {
+		msg = strings.TrimSpace(line)
 	}
 	if strings.HasPrefix(msg, "[SUCCESS]") {
 		d.confirmSwap(msg)
 		return
 	}
-	if d.statusIncoming && msg == "STATUS" {
-		d.statusReading = ReadingModel
-		d.statusStarted = true
-		d.statusIncoming = false
-		return
+	if d.probe != nil && d.probe.readStatus(msg) {
+		d.finishStatus(nil)
 	}
-	if d.statusReading == NotReadingStatus || strings.TrimSpace(msg) == "" {
-		return
-	}
-	if strings.HasPrefix(msg, "==") {
-		if d.statusStarted {
-			d.statusStarted = false
-		} else {
-			d.statusReading = NotReadingStatus
-			d.statusIncoming = false
-			d.NumOfOutputs = len(d.Outputs)
-			d.isRunning = true
+}
+
+// beginStatus starts a fresh snapshot even when command echo is disabled.
+// The caller holds mu, as for finishStatus.
+func (d *BlustreamMatrix) beginStatus() {
+	debugLog("[%s] serial open, requesting STATUS", d.ShortName)
+	probe := &BlustreamState{}
+	d.probe = probe
+	probe.timeout = time.AfterFunc(5*time.Second, func() {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		if d.probe == probe {
+			d.finishStatus(errors.New("no complete STATUS reply within 5s"))
 		}
+	})
+}
+
+func (d *BlustreamMatrix) finishStatus(err error) {
+	p := d.probe
+	p.timeout.Stop()
+	d.probe = nil
+	d.HasError, d.Error = err != nil, err
+	if err != nil {
+		d.clearStatus()
+		log.Printf("[%s] %v", d.ShortName, err)
 		return
 	}
-	d.readStatus(msg)
+	d.Name = p.Model
+	if p.CurrentVersion != "" {
+		d.Name += " v" + p.CurrentVersion
+	}
+	d.Inputs, d.Outputs = p.inputs, p.outputs
+	d.NumOfInputs, d.NumOfOutputs = len(p.inputs), len(p.outputs)
+	now := time.Now().UTC()
+	d.LastStatusAt = &now
+	d.isRunning = true
+	debugLog("[%s] connected to %s", d.ShortName, d.Name)
 }
 
 // GetInput will return an input with a given name
